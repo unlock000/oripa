@@ -321,7 +321,7 @@
               <button class="btn-mini" id="btnRegister" type="button">はじめての人はこちら：新規登録</button>
             </div>
           </form>
-          <p class="auth-note">※ このGitHub公開版はサーバーがないため、アカウントとセーブデータはこの端末のブラウザ内（localStorage）にだけ保存されます。別の端末やブラウザとは同期されず、ブラウザのデータを消すと消えてしまいます。パスワードはハッシュ化して保存され、平文では保存されません。</p>
+          <p class="auth-note">※ アカウントとセーブデータは共有データベースに保存されるので、別の端末やブラウザからでも同じアカウントでログインすれば続きから遊べます。限定景品の在庫も全員で共有です。パスワードはハッシュ化して保存され、平文では保存されません。</p>
         </div>
       </section>
 
@@ -613,22 +613,61 @@
     var HAZURE_IMG = A("card-mystery.webp");
     var TICKET_IMG = A("ticket-gold.webp");
 
-    /* ================= アカウント（localStorage保存） ================= */
-    var USERS_KEY = "oripa_users_v1";
-    var SESSION_KEY = "oripa_session_v1";
-    function saveKeyFor(username){ return "oripa_save_v1_" + username; }
-    function loadUsers(){
-      try { var u = JSON.parse(localStorage.getItem(USERS_KEY) || "[]"); return Array.isArray(u) ? u : []; }
-      catch(e){ return []; }
+    /* ================= アカウント（Supabase共有DB保存） =================
+       共有テーブル public.favorites（キー列 passcode ＋ jsonb列 ids）を使い、
+       行キーは接頭辞「oripa:」で名前空間を分ける（他スペースの行には触れない）。
+       ・アカウント行 "oripa:user:<ユーザー名>" → ids = {passHash, isAdmin, save, createdAt}
+       ・管理者行     "oripa:meta"               → ids = {admin: "<ユーザー名>"}（最初の登録者が claim する）
+       ・共有在庫行   "oripa:stock"              → ids = {<stockKey>: 消費数, gandora: 0/1}（全員で共有）
+       パスワードは SHA-256 ハッシュのみを保存し、平文は保存しない。 */
+    var SB_URL = "https://ikjnnbhvgbypexgelbln.supabase.co";
+    var SB_ANON = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Imlram5uYmh2Z2J5cGV4Z2VsYmxuIiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTY2MTMxNzQsImV4cCI6MjExMjE4OTE3NH0.BcfruzOUnqtnSv7FNQpwnG37AGVD5DwWU0WwaOnGRrs";
+    var SESSION_KEY = "oripa_session_v1"; /* 端末に残すのはセッション復元用トークン（ユーザー名＋ランダムトークン）のみ。セーブ本体はDB */
+    var STOCK_KEY = "oripa:stock";
+    var META_KEY = "oripa:meta";
+    function userKey(username){ return "oripa:user:" + username; }
+    function sbHeaders(){ return { "apikey": SB_ANON, "Authorization": "Bearer " + SB_ANON, "Content-Type": "application/json" }; }
+    function sbGetRow(key){
+      return fetch(SB_URL + "/rest/v1/favorites?passcode=eq." + encodeURIComponent(key) + "&select=ids", { headers: sbHeaders() })
+        .then(function(res){ if (!res.ok) throw new Error("http " + res.status); return res.json(); })
+        .then(function(rows){ return (rows && rows.length && rows[0].ids && typeof rows[0].ids === "object") ? rows[0].ids : null; });
     }
-    function saveUsers(users){
-      try { localStorage.setItem(USERS_KEY, JSON.stringify(users)); } catch(e){}
+    function sbUpsertRow(key, ids){
+      return fetch(SB_URL + "/rest/v1/favorites", { method: "POST", headers: Object.assign(sbHeaders(), { "Prefer": "resolution=merge-duplicates" }), body: JSON.stringify({ passcode: key, ids: ids, updated_at: new Date().toISOString() }) })
+        .then(function(res){ if (!res.ok) throw new Error("http " + res.status); return true; });
     }
-    function findUser(username){
-      var users = loadUsers();
-      for (var i = 0; i < users.length; i++) if (users[i].username === username) return users[i];
-      return null;
+    function sbListUserRows(){
+      return fetch(SB_URL + "/rest/v1/favorites?passcode=like." + encodeURIComponent("oripa:user:*") + "&select=passcode,ids", { headers: sbHeaders() })
+        .then(function(res){ if (!res.ok) throw new Error("http " + res.status); return res.json(); })
+        .then(function(rows){
+          var out = [];
+          (rows || []).forEach(function(r){
+            if (!r || typeof r.passcode !== "string" || r.passcode.indexOf("oripa:user:") !== 0) return;
+            var ids = (r.ids && typeof r.ids === "object") ? r.ids : {};
+            if (typeof ids.passHash !== "string") return;
+            out.push({ username: r.passcode.slice("oripa:user:".length), passHash: ids.passHash, isAdmin: !!ids.isAdmin, createdAt: ids.createdAt || 0, save: ids.save || null, sessionToken: (typeof ids.sessionToken === "string" && ids.sessionToken) ? ids.sessionToken : null });
+          });
+          return out;
+        });
     }
+    var userRecords = {}; /* username -> {username, passHash, isAdmin, createdAt, save} のキャッシュ */
+    function fetchUserRecord(username){
+      return sbGetRow(userKey(username)).then(function(ids){
+        if (!ids || typeof ids.passHash !== "string") return null;
+        var rec = { username: username, passHash: ids.passHash, isAdmin: !!ids.isAdmin, createdAt: ids.createdAt || 0, save: ids.save || null, sessionToken: (typeof ids.sessionToken === "string" && ids.sessionToken) ? ids.sessionToken : null };
+        userRecords[username] = rec;
+        return rec;
+      });
+    }
+    /* セッション復元用のランダムトークン（パスワードハッシュとは別物） */
+    function newSessionToken(){
+      var bytes = new Uint8Array(24);
+      if (window.crypto && crypto.getRandomValues) crypto.getRandomValues(bytes);
+      else for (var i = 0; i < bytes.length; i++) bytes[i] = Math.floor(Math.random() * 256);
+      return "st$" + Array.prototype.map.call(bytes, function(b){ return ("0" + b.toString(16)).slice(-2); }).join("");
+    }
+    function findUser(username){ return userRecords[username] || null; }
+    function isCurrentAdmin(){ var rec = currentUser ? userRecords[currentUser] : null; return !!(rec && rec.isAdmin); }
     /* パスワードは平文で保存せず、SHA-256（使えない環境では代替ハッシュ）でハッシュ化する */
     function hashPassword(username, password){
       var text = "oripa::" + String(username).toLowerCase() + "::" + password;
@@ -652,7 +691,7 @@
     }
     var currentUser = null; /* ログイン中のユーザー名（未ログイン時は null） */
 
-    /* ================= 状態（ログイン中のアカウントごとにlocalStorageへ保存） ================= */
+    /* ================= 状態（ログイン中のアカウントのDB行へ保存） ================= */
     function freshState(){
       return { points: 0, total: 0,
         counts: { tokutou: 0, ooatari: 0, chuu: 0, small: 0, hazure: 0 },
@@ -662,25 +701,49 @@
     }
     var state = freshState();
 
-    /* 現在のアカウントのセーブデータを保存する */
+    /* セーブデータを正規化する（欠けた項目は初期値で補う） */
+    function normalizeState(s){
+      var f = freshState();
+      if (s && typeof s === "object"){ for (var k in f) if (Object.prototype.hasOwnProperty.call(s, k)) f[k] = s[k]; }
+      return f;
+    }
+    /* 指定アカウントの行をDBへ書き戻す */
+    function persistRecord(username){
+      var rec = userRecords[username];
+      if (!rec) return Promise.resolve(false);
+      if (username === currentUser) rec.save = state;
+      var sv = normalizeState(rec.save);
+      delete sv.stockUsed; delete sv.gandoraGone; /* 在庫は oripa:stock 行で全員共有のためセーブには含めない */
+      return sbUpsertRow(userKey(username), { passHash: rec.passHash, isAdmin: !!rec.isAdmin, save: sv, createdAt: rec.createdAt || Date.now(), sessionToken: rec.sessionToken || null });
+    }
+    /* 現在のアカウントのセーブデータをDBへ保存する（変更のたびに呼ばれる） */
     function persistState(){
-      if (!currentUser) return;
-      try { localStorage.setItem(saveKeyFor(currentUser), JSON.stringify(state)); } catch(e){}
+      if (!currentUser) return Promise.resolve(false);
+      return persistRecord(currentUser).catch(function(){ return false; });
     }
-    /* 指定アカウントのセーブデータを読み込む（なければ初期状態） */
-    function loadStateFor(username){
-      try {
-        var raw = localStorage.getItem(saveKeyFor(username));
-        if (!raw) return freshState();
-        var s = JSON.parse(raw);
-        var f = freshState();
-        for (var k in f) if (Object.prototype.hasOwnProperty.call(s, k)) f[k] = s[k];
-        return f;
-      } catch(e){ return freshState(); }
+
+    /* ================= 共有在庫（oripa:stock 行・全員で共有） =================
+       限定景品ごとの消費数：ガンドラX(gandora)上限1／ストームエメラルダ(storm)上限10／
+       PRISMATIC ART COLLECTION(pac)上限5／肉まんスクイーズ(nikuman)上限1／
+       大当たり実物4種(oo-knight, oo-moviebox, oo-rc02, oo-pgb)は各上限1。 */
+    function emptyStock(){ return { "oo-knight": 0, "oo-moviebox": 0, "oo-rc02": 0, "oo-pgb": 0, "nikuman": 0, "storm": 0, "pac": 0, "gandora": 0 }; }
+    var sharedStock = emptyStock();
+    function normalizeStock(ids){
+      var s = emptyStock();
+      if (ids && typeof ids === "object"){ for (var k in s) if (typeof ids[k] === "number" && isFinite(ids[k])) s[k] = Math.max(0, Math.floor(ids[k])); }
+      return s;
     }
-    function writeStateFor(username, s){
-      try { localStorage.setItem(saveKeyFor(username), JSON.stringify(s)); } catch(e){}
+    /* 共有在庫を state 側のミラー（stockUsed / gandoraGone）へ同期する */
+    function syncStockMirror(){
+      state.stockUsed = { "oo-knight": sharedStock["oo-knight"], "oo-moviebox": sharedStock["oo-moviebox"], "oo-rc02": sharedStock["oo-rc02"], "oo-pgb": sharedStock["oo-pgb"], "nikuman": sharedStock["nikuman"], "storm": sharedStock["storm"], "pac": sharedStock["pac"] };
+      state.gandoraGone = (sharedStock.gandora || 0) >= 1;
     }
+    /* 共有在庫行を読み直す（失敗時は手元のミラーを維持） */
+    function refreshStock(){
+      return sbGetRow(STOCK_KEY).then(function(ids){ sharedStock = normalizeStock(ids); syncStockMirror(); return sharedStock; })
+        .catch(function(){ return sharedStock; });
+    }
+    function writeStock(){ return sbUpsertRow(STOCK_KEY, sharedStock); }
 
     function $(id){ return document.getElementById(id); }
     function fmt(n){ return n.toLocaleString("ja-JP"); }
@@ -712,9 +775,15 @@
     }
     function vibrate(p){ if (navigator.vibrate) { try { navigator.vibrate(p); } catch(e){} } }
 
-    /* ================= 在庫 ================= */
-    function stockGone(p){ return p.stockKey && (state.stockUsed[p.stockKey] || 0) >= p.stockLimit; }
-    function stockLeft(p){ return p.stockLimit - (state.stockUsed[p.stockKey] || 0); }
+    /* ================= 在庫（共有在庫行のミラーで判定） ================= */
+    function stockGone(p){
+      if (p.uniqueOnce) return (sharedStock.gandora || 0) >= 1;
+      return !!(p.stockKey && (sharedStock[p.stockKey] || 0) >= p.stockLimit);
+    }
+    function stockLeft(p){
+      if (p.uniqueOnce) return Math.max(0, 1 - (sharedStock.gandora || 0));
+      return p.stockLimit - (sharedStock[p.stockKey] || 0);
+    }
 
     /* ================= 抽選 ================= */
     function drawRankBase(){
@@ -771,33 +840,78 @@
       if (state.history.length > 1000) state.history.length = 1000;
       return entry;
     }
-    /* もらう／ptにする の確定・変更（在庫は「もらう」で消費、pt化で戻る） */
+    /* もらう／ptにする の確定・変更。
+       在庫は「もらう」で共有在庫行を読み直して上限チェックのうえ消費し、
+       「ptにする」では消費しない（もらう済みをpt化した場合のみ消費が戻る）。 */
     function choosePrize(entry, act){
-      if (entry.kind !== "prize") return;
+      if (entry.kind !== "prize" || entry._busy) return Promise.resolve(false);
       var wasKept = entry.status === "kept";
+      var stockKey = entry.stockKey || (entry.uniqueOnce ? "gandora" : null);
+      var stockLimit = entry.uniqueOnce ? 1 : (entry.stockLimit || 0);
       if (act === "keep"){
-        if (entry.stockKey && !wasKept){
-          if ((state.stockUsed[entry.stockKey] || 0) >= entry.stockLimit){ toast("この景品は排出終了しているよ"); return; }
-          state.stockUsed[entry.stockKey] = (state.stockUsed[entry.stockKey] || 0) + 1;
+        if (wasKept) return Promise.resolve(false);
+        if (stockKey){
+          entry._busy = true;
+          return refreshStock().then(function(){
+            if ((sharedStock[stockKey] || 0) >= stockLimit){
+              delete entry._busy;
+              toast("この景品は排出終了しているよ");
+              renderAll();
+              return false;
+            }
+            sharedStock[stockKey] = (sharedStock[stockKey] || 0) + 1;
+            syncStockMirror();
+            return writeStock().then(function(){
+              delete entry._busy;
+              if (entry.status === "points") state.points -= entry.value;
+              entry.status = "kept";
+              renderAll();
+              return true;
+            });
+          }).catch(function(){
+            delete entry._busy;
+            toast("在庫の確認に失敗したよ。通信状態を確認してもう一度試してね");
+            return false;
+          });
         }
-        if (entry.uniqueOnce) state.gandoraGone = true;
         if (entry.status === "points") state.points -= entry.value;
         entry.status = "kept";
-      } else if (act === "pt"){
-        if (entry.keepOnly) return;
-        if (wasKept && entry.stockKey) state.stockUsed[entry.stockKey] = Math.max(0, (state.stockUsed[entry.stockKey] || 0) - 1);
-        if (wasKept && entry.uniqueOnce) state.gandoraGone = false;
+        renderAll();
+        return Promise.resolve(true);
+      }
+      if (act === "pt"){
+        if (entry.keepOnly) return Promise.resolve(false);
+        if (wasKept && stockKey){
+          entry._busy = true;
+          return refreshStock().then(function(){
+            sharedStock[stockKey] = Math.max(0, (sharedStock[stockKey] || 0) - 1);
+            syncStockMirror();
+            return writeStock();
+          }).then(function(){
+            delete entry._busy;
+            if (entry.status !== "points") state.points += entry.value;
+            entry.status = "points";
+            renderAll();
+            return true;
+          }).catch(function(){
+            delete entry._busy;
+            toast("在庫の更新に失敗したよ。通信状態を確認してもう一度試してね");
+            return false;
+          });
+        }
         if (entry.status !== "points") state.points += entry.value;
         entry.status = "points";
+        renderAll();
+        return Promise.resolve(true);
       }
-      renderAll();
+      return Promise.resolve(false);
     }
 
     /* ================= 画面遷移 ================= */
     var lastScreen = "screen-title";
     function show(id){
       if (!currentUser && id !== "screen-auth") id = "screen-auth";
-      if (id === "screen-admin" && !(currentUser && findUser(currentUser) && findUser(currentUser).isAdmin)) id = "screen-title";
+      if (id === "screen-admin" && !isCurrentAdmin()) id = "screen-title";
       var secs = document.querySelectorAll(".screen");
       for (var i = 0; i < secs.length; i++) secs[i].classList.toggle("active", secs[i].id === id);
       if (id !== "screen-stage" && id !== "screen-result") lastScreen = id;
@@ -817,7 +931,7 @@
     function updateAccountBar(){
       var bar = $("accountBar");
       if (!currentUser){ bar.classList.remove("on"); return; }
-      var u = findUser(currentUser);
+      var u = userRecords[currentUser] || null;
       bar.classList.add("on");
       $("accountWho").innerHTML = "👤 " + esc(currentUser) + (u && u.isAdmin ? '<span class="admin-badge">管理者</span>' : "");
       $("btnAdmin").style.display = (u && u.isAdmin) ? "" : "none";
@@ -944,24 +1058,30 @@
 
     function startSingle(){
       if (state.points < 1000) return;
-      state.points -= 1000;
-      current = drawOne();
-      currentEntry = settle(current);
-      stageMode = "single"; seq = null;
-      openStage();
-      renderAll();
+      refreshStock().then(function(){
+        if (state.points < 1000) return;
+        state.points -= 1000;
+        current = drawOne();
+        currentEntry = settle(current);
+        stageMode = "single"; seq = null;
+        openStage();
+        renderAll();
+      });
     }
     function startMulti(n){
       var cost = n * 1000;
       if (state.points < cost) return;
-      state.points -= cost;
-      var list = [], entries = [];
-      for (var i = 0; i < n; i++){ var p = drawOne(); list.push(p); entries.push(settle(p)); }
-      seq = { list: list, entries: entries, idx: 0, n: n };
-      stageMode = "seq";
-      current = list[0]; currentEntry = entries[0];
-      openStage();
-      renderAll();
+      refreshStock().then(function(){
+        if (state.points < cost) return;
+        state.points -= cost;
+        var list = [], entries = [];
+        for (var i = 0; i < n; i++){ var p = drawOne(); list.push(p); entries.push(settle(p)); }
+        seq = { list: list, entries: entries, idx: 0, n: n };
+        stageMode = "seq";
+        current = list[0]; currentEntry = entries[0];
+        openStage();
+        renderAll();
+      });
     }
     function openStage(){
       tearDone = false; flipped = false;
@@ -1131,7 +1251,12 @@
           var hid = +this.getAttribute("data-hid"), act = this.getAttribute("data-act");
           var entry = null;
           for (var j = 0; j < state.history.length; j++) if (state.history[j].hid === hid) entry = state.history[j];
-          if (entry){ choosePrize(entry, act); refreshResultLists(); toast(act === "keep" ? "🎁 もらう を選んだよ" : "💰 ptにしたよ"); }
+          if (entry){
+            Promise.resolve(choosePrize(entry, act)).then(function(done){
+              refreshResultLists();
+              if (done) toast(act === "keep" ? "🎁 もらう を選んだよ" : "💰 ptにしたよ");
+            });
+          }
         });
       }
     }
@@ -1298,7 +1423,7 @@
       openStage();
     });
     $("btnRushEndOk").addEventListener("click", function(){ $("rushEndOverlay").classList.remove("on"); show("screen-title"); renderAll(); });
-    $("btnLineup").addEventListener("click", function(){ renderLineup(); show("screen-lineup"); });
+    $("btnLineup").addEventListener("click", function(){ refreshStock().then(function(){ renderLineup(); show("screen-lineup"); }); });
     $("btnLineupBack").addEventListener("click", function(){ show("screen-title"); });
     $("btnToCollection").addEventListener("click", function(){ renderCollection(); show("screen-collection"); });
     $("btnResultCollection").addEventListener("click", function(){ renderCollection(); show("screen-collection"); });
@@ -1362,49 +1487,97 @@
       if (!password || password.length < 4) return "パスワードは4文字以上にしてね";
       return "";
     }
+    /* セッションはユーザー名だけでは復元しない：ログインのたびに発行する
+       ランダムなセッショントークン（パスワードハッシュとは別物）を端末へ残し、
+       復元時にDBの行に保存されたトークンと一致した場合だけログインする。
+       ログアウトするとDB側のトークンも消去され、旧トークンでは復元できない */
+    function storeSession(username){
+      var rec = userRecords[username];
+      try { localStorage.setItem(SESSION_KEY, JSON.stringify({ u: username, t: rec ? (rec.sessionToken || "") : "" })); } catch(e){}
+    }
+    function readSession(){
+      try {
+        var raw = localStorage.getItem(SESSION_KEY);
+        if (!raw) return null;
+        var s = JSON.parse(raw);
+        if (s && typeof s.u === "string" && typeof s.t === "string" && s.t) return s;
+        return null;
+      } catch(e){ return null; }
+    }
+    function clearSession(){ try { localStorage.removeItem(SESSION_KEY); } catch(e){} }
     function enterGame(username){
       currentUser = username;
-      try { localStorage.setItem(SESSION_KEY, username); } catch(e){}
-      state = loadStateFor(username);
+      storeSession(username);
+      var rec = userRecords[username];
+      state = normalizeState(rec ? rec.save : null);
+      syncStockMirror();
       document.body.classList.toggle("rush-goku", !!(state.rush && state.rush.kind === "extreme"));
       $("authPassword").value = "";
       authMsg("", false);
       show("screen-title");
       renderAll();
     }
+    function setAuthBusy(busy){
+      $("btnLogin").disabled = busy;
+      $("btnRegister").disabled = busy;
+    }
+    function authChain(p){
+      return p.then(function(){ setAuthBusy(false); }, function(){ setAuthBusy(false); });
+    }
     function doLogin(){
       var inp = readAuthInputs();
       var err = validateAuthInputs(inp.username, inp.password);
       if (err){ authMsg(err, false); return; }
-      var user = findUser(inp.username);
-      if (!user){ authMsg("そのユーザー名は登録されていないよ。新規登録してね", false); return; }
-      hashPassword(inp.username, inp.password).then(function(hash){
-        if (hash !== user.passHash){ authMsg("パスワードが違うよ", false); return; }
-        toast("👤 " + inp.username + " でログインしたよ");
-        enterGame(inp.username);
-      });
+      setAuthBusy(true);
+      authMsg("ログイン中…", true);
+      authChain(fetchUserRecord(inp.username).then(function(rec){
+        if (!rec){ authMsg("そのユーザー名は登録されていないよ。新規登録してね", false); return; }
+        return hashPassword(inp.username, inp.password).then(function(hash){
+          if (hash !== rec.passHash){ authMsg("パスワードが違うよ", false); return; }
+          rec.sessionToken = newSessionToken(); /* ログインのたびにトークンを発行し直す */
+          return persistRecord(inp.username).then(function(){
+            return refreshStock().then(function(){
+              toast("👤 " + inp.username + " でログインしたよ");
+              enterGame(inp.username);
+            });
+          });
+        });
+      }).catch(function(){ authMsg("通信に失敗したよ。少し待ってからもう一度試してね", false); }));
     }
     function doRegister(){
       var inp = readAuthInputs();
       var err = validateAuthInputs(inp.username, inp.password);
       if (err){ authMsg(err, false); return; }
-      if (findUser(inp.username)){ authMsg("そのユーザー名はもう使われているよ", false); return; }
-      hashPassword(inp.username, inp.password).then(function(hash){
-        var users = loadUsers();
-        var isAdmin = users.length === 0; /* 最初に登録したアカウントが管理者 */
-        users.push({ username: inp.username, passHash: hash, isAdmin: isAdmin, createdAt: Date.now() });
-        saveUsers(users);
-        writeStateFor(inp.username, freshState());
-        toast(isAdmin ? "🎉 登録完了！最初のアカウントなので管理者になったよ" : "🎉 登録完了！");
-        enterGame(inp.username);
-      });
+      setAuthBusy(true);
+      authMsg("登録中…", true);
+      authChain(fetchUserRecord(inp.username).then(function(existing){
+        if (existing){ authMsg("そのユーザー名はもう使われているよ", false); return; }
+        return hashPassword(inp.username, inp.password).then(function(hash){
+          return sbGetRow(META_KEY).then(function(meta){
+            var adminName = (meta && typeof meta.admin === "string" && meta.admin) ? meta.admin : null;
+            var isAdmin = !adminName || adminName === inp.username; /* 管理者未設定なら最初の登録者が claim する */
+            var rec = { username: inp.username, passHash: hash, isAdmin: isAdmin, createdAt: Date.now(), save: freshState(), sessionToken: newSessionToken() };
+            userRecords[inp.username] = rec;
+            var chain = persistRecord(inp.username);
+            if (isAdmin && adminName !== inp.username) chain = chain.then(function(){ return sbUpsertRow(META_KEY, { admin: inp.username }); });
+            return chain.then(function(){
+              return refreshStock().then(function(){
+                toast(isAdmin ? "🎉 登録完了！最初のアカウントなので管理者になったよ" : "🎉 登録完了！");
+                enterGame(inp.username);
+              });
+            });
+          });
+        });
+      }).catch(function(){ authMsg("通信に失敗したよ。少し待ってからもう一度試してね", false); }));
     }
     $("authForm").addEventListener("submit", function(e){ e.preventDefault(); doLogin(); });
     $("btnRegister").addEventListener("click", function(){ doRegister(); });
     $("btnLogout").addEventListener("click", function(){
-      persistState();
+      var uname = currentUser;
+      var rec = uname ? userRecords[uname] : null;
+      if (rec){ rec.save = state; rec.sessionToken = null; persistRecord(uname); /* DB側トークンも消して旧セッションを無効化 */ }
       currentUser = null;
-      try { localStorage.removeItem(SESSION_KEY); } catch(e){}
+      clearSession();
       state = freshState();
       document.body.classList.remove("rush-goku");
       $("rushEndOverlay").classList.remove("on");
@@ -1416,10 +1589,18 @@
 
     /* ================= 管理者モード ================= */
     function renderAdmin(){
-      var users = loadUsers();
-      if (!users.length){ $("adminList").innerHTML = '<p class="empty-note">登録ユーザーはまだいないよ</p>'; return; }
+      $("adminList").innerHTML = '<p class="empty-note">読み込み中…</p>';
+      sbListUserRows().then(function(users){
+        users.forEach(function(u){ userRecords[u.username] = u; });
+        if (!users.length){ $("adminList").innerHTML = '<p class="empty-note">登録ユーザーはまだいないよ</p>'; return; }
+        renderAdminList(users);
+      }).catch(function(){
+        $("adminList").innerHTML = '<p class="empty-note">ユーザー一覧の取得に失敗したよ。通信状態を確認してね</p>';
+      });
+    }
+    function renderAdminList(users){
       $("adminList").innerHTML = users.map(function(u){
-        var s = (currentUser === u.username) ? state : loadStateFor(u.username);
+        var s = (currentUser === u.username) ? state : normalizeState(u.save);
         return '<div class="admin-item">' +
           '<div class="admin-item-head"><span class="admin-item-name">👤 ' + esc(u.username) + "</span>" +
           (u.isAdmin ? '<span class="admin-badge" style="background:linear-gradient(180deg,var(--gold2),var(--gold));color:#241a02;border-radius:999px;font-size:.7rem;font-weight:900;padding:2px 8px">管理者</span>' : "") +
@@ -1447,32 +1628,41 @@
       if (username === currentUser){
         state.points = values.points; state.tickets = values.tickets; state.gokuTickets = values.gokuTickets;
         renderAll();
+        toast("💾 " + username + " のデータを保存したよ");
+        renderAdmin();
       } else {
-        var s = loadStateFor(username);
+        var rec = userRecords[username];
+        if (!rec){ toast("ユーザーデータが見つからなかったよ"); return; }
+        var s = normalizeState(rec.save);
         s.points = values.points; s.tickets = values.tickets; s.gokuTickets = values.gokuTickets;
-        writeStateFor(username, s);
+        rec.save = s;
+        persistRecord(username).then(function(){
+          toast("💾 " + username + " のデータを保存したよ");
+          renderAdmin();
+        }).catch(function(){ toast("保存に失敗したよ。通信状態を確認してね"); });
       }
-      toast("💾 " + username + " のデータを保存したよ");
-      renderAdmin();
     });
     $("btnAdmin").addEventListener("click", function(){ renderAdmin(); show("screen-admin"); });
     $("btnAdminBack").addEventListener("click", function(){ show("screen-title"); renderAll(); });
 
     $("ratesRows").innerHTML = ratesHTML();
-    /* セッション復元：ログイン済みなら続きから、未ログインならログイン画面へ */
+    /* セッション復元：端末に残したユーザー名でDBから読み直し、ログイン済みなら続きから */
     (function(){
-      var saved = null;
-      try { saved = localStorage.getItem(SESSION_KEY); } catch(e){}
-      if (saved && findUser(saved)){
-        currentUser = saved;
-        state = loadStateFor(saved);
-        document.body.classList.toggle("rush-goku", !!(state.rush && state.rush.kind === "extreme"));
-        show("screen-title");
-      } else {
-        currentUser = null;
-        show("screen-auth");
-      }
+      var sess = readSession();
+      currentUser = null;
+      show("screen-auth");
       renderAll();
+      if (sess){
+        authMsg("ログイン中…", true);
+        fetchUserRecord(sess.u).then(function(rec){
+          if (!rec || !rec.sessionToken || rec.sessionToken !== sess.t){
+            clearSession();
+            authMsg("", false);
+            return;
+          }
+          return refreshStock().then(function(){ enterGame(sess.u); });
+        }).catch(function(){ authMsg("", false); });
+      }
     })();
     </script>
   </body>
