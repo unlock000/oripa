@@ -521,6 +521,7 @@
         { name: "中景品（氷の狼）", img: A("art-r-wolf.webp") },
         { name: "中景品（九尾の狐）", img: A("art-fox.webp") },
         { name: "何かのプライズ", img: A("prize-mystery.webp") },
+        { name: "肉まんスクイーズ", img: A("prize-nikuman.webp"), stockKey: "nikuman", stockLimit: 1 },
         { name: "PSA10 《黒金の暴竜ガンドラX》", img: A("slab-gandora.webp"), uniqueOnce: true, keepOnly: true }
       ],
       small: [
@@ -613,9 +614,9 @@
         if (sel.ticket){ p.kind = "ticket"; p.ticketN = 1; p.name = "バースデーラッシュチケット ×1"; p.img = TICKET_IMG; }
         else { p.name = sel.name; p.img = sel.img; p.stockKey = sel.stockKey; p.stockLimit = sel.stockLimit; }
       } else if (rank === "chuu"){
-        var cpool = RANK_PRIZES.chuu.filter(function(q){ return !q.uniqueOnce || !state.gandoraGone; });
+        var cpool = RANK_PRIZES.chuu.filter(function(q){ return (!q.uniqueOnce || !state.gandoraGone) && !stockGone(q); });
         var cp = pick(cpool);
-        p.name = cp.name; p.img = cp.img; p.keepOnly = !!cp.keepOnly; p.uniqueOnce = !!cp.uniqueOnce;
+        p.name = cp.name; p.img = cp.img; p.keepOnly = !!cp.keepOnly; p.uniqueOnce = !!cp.uniqueOnce; p.stockKey = cp.stockKey || null; p.stockLimit = cp.stockLimit || 0;
       } else if (rank === "small"){
         var spool = RANK_PRIZES.small.filter(function(q){ return !stockGone(q); });
         var sframes = spool.concat([{ bonus: true }]);
@@ -759,7 +760,7 @@
       var notes = {
         tokutou: "排出率 " + RATES.tokutou + "% ・ 景品は実物2種／バースデーラッシュチケット×3／極チケットの3枠からランダム（実物は もらう／30,000ptにする が選べる）",
         ooatari: "排出率 " + RATES.ooatari + "% ・ 実物4種（各1箱限定）＋バースデーラッシュチケット×1の5枠からランダム（実物は もらう／10,000ptにする が選べる）",
-        chuu: "排出率 " + RATES.chuu + "% ・ 4種からランダム（もらう／2,000ptにする が選べる）。PSA10 《黒金の暴竜ガンドラX》は全体で1回のみ・もらう専用",
+        chuu: "排出率 " + RATES.chuu + "% ・ 5種からランダム（もらう／2,000ptにする が選べる）。肉まんスクイーズは全体で1つ限定、PSA10 《黒金の暴竜ガンドラX》は全体で1回のみ・もらう専用",
         small: "排出率 " + RATES.small + "% ・ パック12種と500ptボーナスの13種からランダム（パックは もらう／500ptにする が選べる・ボーナスは自動でpt付与）。ストームエメラルダは10パック限定／PRISMATIC ART COLLECTIONは5パック限定（「もらう」で消費・pt化では戻る）",
         hazure: "排出率 " + RATES.hazure + "% ・ 何かのカード（もらう／100ptにする が選べる）。ただしハズレの30%は復活で中当たりに化ける"
       };
@@ -1202,7 +1203,7 @@
       "【通常ラッシュ】1回転ごとにまず20%の終了抽選があり（継続率80%）、終了しなかった場合は 1,000pt枠60% / 中当たり25% / 大当たり10% / 特等5% の内訳で当選します。報酬は 1,000pt枠＝1,000pt / 中当たり＝3,000pt / 大当たり＝5,000pt / 特等＝10,000pt（全て自動でpt付与・チケットは付きません）。終了回転でも最低保証1,000ptが付きます。" +
       "【極ラッシュ】1回転ごとにまず10%の終了抽選があり（継続率90%）、終了しなかった場合は 1,500pt枠30% / 中当たり40% / 大当たり20% / 特等10% の内訳で当選します。報酬は 1,500pt枠＝1,500pt / 中当たり＝3,000pt / 大当たり＝10,000pt / 特等＝15,000pt（全て自動でpt付与）。終了回転でも最低保証1,500ptが付きます。" +
       "ラッシュ中は単発のみ・画面ロック・ポイント消費なしで、10連・100連は使えません。100連は100,000ptで、通常確率のまま100回独立抽選し（復活も各回に適用）、結果は集計＋中当たり以上のグリッド表示になります。" +
-      "在庫限定：大当たりの実物4種は各1箱限定、ストームエメラルダは10パック限定、PRISMATIC ART COLLECTIONは5パック限定、PSA10 《黒金の暴竜ガンドラX》は全体で1回のみ（もらう専用）。在庫は「もらう」を選んだ時点で消費され、「ptにする」を選べば戻ります。";
+      "在庫限定：大当たりの実物4種は各1箱限定、ストームエメラルダは10パック限定、PRISMATIC ART COLLECTIONは5パック限定、肉まんスクイーズは1つ限定、PSA10 《黒金の暴竜ガンドラX》は全体で1回のみ（もらう専用）。在庫は「もらう」を選んだ時点で消費され、「ptにする」を選べば戻ります。";
 
     $("ratesRows").innerHTML = ratesHTML();
     renderAll();
